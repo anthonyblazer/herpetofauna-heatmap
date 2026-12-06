@@ -3,6 +3,10 @@
 Run from the repo root:
     python -m src.ingest.inaturalist --taxon "Terrapene carolina" \
         --out data/raw/box_turtle_obs.parquet
+
+Target group (all reptiles and amphibians except the focal genus):
+    python -m src.ingest.inaturalist --taxon-id 26036,20978 --exclude-genus Terrapene \
+        --out data/raw/herp_target_group.parquet
 """
 from __future__ import annotations
 
@@ -67,14 +71,14 @@ def parse_observation(obs: dict) -> dict | None:
     }
 
 
-def fetch_observations(taxon: str, lat: float, lon: float, radius_mi: float,
-                       max_rows: int | None = None, pause: float = 1.0) -> pd.DataFrame:
+def fetch_observations(taxon: str | None, lat: float, lon: float, radius_mi: float,
+                       max_rows: int | None = None, pause: float = 1.0,
+                       taxon_id: str | None = None) -> pd.DataFrame:
     """Page through the API (oldest first, by id) and return one DataFrame."""
     rows: list[dict] = []
     last_id = 0
     while max_rows is None or len(rows) < max_rows:
         params = {
-            "taxon_name": taxon,
             "quality_grade": "research",
             "captive": "false",          # wild observations only
             "lat": lat,
@@ -85,6 +89,10 @@ def fetch_observations(taxon: str, lat: float, lon: float, radius_mi: float,
             "order": "asc",
             "id_above": last_id,
         }
+        if taxon:
+            params["taxon_name"] = taxon
+        if taxon_id:
+            params["taxon_id"] = taxon_id
         results = _get_json(params).get("results", [])
         if not results:
             break
@@ -107,6 +115,14 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+def exclude_genus(df: pd.DataFrame, genus: str) -> pd.DataFrame:
+    """Remove rows whose taxon name starts with the given genus (e.g. the focal species)."""
+    keep = ~df["taxon_name"].fillna("").str.startswith(genus)
+    log.info("after excluding genus %s: %d (removed %d)", genus, int(keep.sum()),
+             int((~keep).sum()))
+    return df[keep].reset_index(drop=True)
+
+
 def validate(df: pd.DataFrame) -> None:
     """Fail loudly on bad data instead of letting it surface later."""
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
@@ -122,9 +138,14 @@ def validate(df: pd.DataFrame) -> None:
         raise ValueError("coordinates out of range")
 
 
-def run(taxon: str, out: Path, lat: float = HEFLIN_LAT, lon: float = HEFLIN_LON,
-        radius_mi: float = 100, max_rows: int | None = None) -> pd.DataFrame:
-    df = clean(fetch_observations(taxon, lat, lon, radius_mi, max_rows))
+def run(taxon: str | None, out: Path, lat: float = HEFLIN_LAT, lon: float = HEFLIN_LON,
+        radius_mi: float = 100, max_rows: int | None = None, taxon_id: str | None = None,
+        exclude: str | None = None) -> pd.DataFrame:
+    if not taxon and not taxon_id:
+        raise ValueError("provide a taxon name or taxon id")
+    df = clean(fetch_observations(taxon, lat, lon, radius_mi, max_rows, taxon_id=taxon_id))
+    if exclude:
+        df = exclude_genus(df, exclude)
     validate(df)
     out.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out, index=False)
@@ -134,7 +155,9 @@ def run(taxon: str, out: Path, lat: float = HEFLIN_LAT, lon: float = HEFLIN_LON,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--taxon", required=True)
+    parser.add_argument("--taxon", default=None, help="taxon name, e.g. 'Terrapene carolina'")
+    parser.add_argument("--taxon-id", default=None, help="comma-separated iNaturalist taxon ids")
+    parser.add_argument("--exclude-genus", default=None, help="drop rows from this genus")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--lat", type=float, default=HEFLIN_LAT)
     parser.add_argument("--lon", type=float, default=HEFLIN_LON)
@@ -142,7 +165,8 @@ def main() -> None:
     parser.add_argument("--max-rows", type=int, default=None)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    run(args.taxon, args.out, args.lat, args.lon, args.radius_mi, args.max_rows)
+    run(args.taxon, args.out, args.lat, args.lon, args.radius_mi, args.max_rows,
+        args.taxon_id, args.exclude_genus)
 
 
 if __name__ == "__main__":
