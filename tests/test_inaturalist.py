@@ -1,7 +1,13 @@
 import pandas as pd
 import pytest
 
-from src.ingest.inaturalist import REQUIRED_COLUMNS, clean, parse_observation, validate
+from src.ingest.inaturalist import (
+    REQUIRED_COLUMNS,
+    clean,
+    exclude_genus,
+    parse_observation,
+    validate,
+)
 
 
 def make_row(**overrides):
@@ -46,3 +52,14 @@ def test_validate_rejects_bad_coordinates():
 
 def test_validate_accepts_good_data():
     validate(pd.DataFrame([make_row()], columns=REQUIRED_COLUMNS))
+
+
+def test_exclude_genus_removes_focal_species():
+    df = pd.DataFrame(
+        [make_row(id=1, taxon_name="Terrapene carolina"),
+         make_row(id=2, taxon_name="Anolis carolinensis"),
+         make_row(id=3, taxon_name=None)],
+        columns=REQUIRED_COLUMNS,
+    )
+    out = exclude_genus(df, "Terrapene")
+    assert sorted(out["id"]) == [2, 3]
