@@ -1,6 +1,5 @@
 import pandas as pd
 import pytest
-
 from src.ingest.inaturalist import (
     REQUIRED_COLUMNS,
     clean,
