@@ -5,6 +5,7 @@ import pytest
 
 from src.ingest.weather import (
     HOURLY_VARS,
+    WeightWindow,
     job_path,
     parse_hourly,
     plan_jobs,
@@ -53,3 +54,20 @@ def test_validate_weather_rejects_wrong_row_count():
     df = parse_hourly({"hourly": {"time": ["2024-01-01T00:00"], "temperature_2m": [1.0]}}, "c")
     with pytest.raises(ValueError):
         validate_weather(df, date(2024, 1, 1), date(2024, 1, 1))
+
+
+def test_weight_window_pauses_until_oldest_request_expires():
+    clock = {"now": 0.0}
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        clock["now"] += seconds
+
+    window = WeightWindow(100, window_s=3600, clock=lambda: clock["now"], sleep=fake_sleep)
+    window.wait_for(60)
+    window.record(60)
+    clock["now"] = 100.0
+    window.wait_for(60)          # 60 + 60 > 100, so it must wait for the first to expire
+    assert slept == [3500.0]
+    assert clock["now"] == 3600.0

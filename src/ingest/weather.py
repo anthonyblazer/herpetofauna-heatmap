@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import logging
 import time
+from collections import deque
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -40,6 +41,32 @@ log = logging.getLogger("ingest.weather")
 
 class RateLimited(RuntimeError):
     """Raised when the API keeps refusing requests, so the run can stop cleanly."""
+
+
+class WeightWindow:
+    """Keeps the request weight spent in the last hour under a cap."""
+
+    def __init__(self, cap: float, window_s: float = 3600, clock=time.monotonic,
+                 sleep=time.sleep):
+        self.cap, self.window_s = cap, window_s
+        self.clock, self.sleep = clock, sleep
+        self.events: deque[tuple[float, float]] = deque()
+
+    def wait_for(self, weight: float) -> None:
+        """Block until a request of this weight fits under the cap."""
+        while True:
+            now = self.clock()
+            while self.events and now - self.events[0][0] >= self.window_s:
+                self.events.popleft()
+            used = sum(w for _, w in self.events)
+            if not self.events or used + weight <= self.cap:
+                return
+            wait = self.window_s - (now - self.events[0][0])
+            log.info("hourly cap reached; pausing %.0f s", wait)
+            self.sleep(max(wait, 1))
+
+    def record(self, weight: float) -> None:
+        self.events.append((self.clock(), weight))
 
 
 def request_weight(n_days: int, n_vars: int = len(HOURLY_VARS), n_locations: int = 1) -> float:
@@ -142,7 +169,9 @@ def fetch_job(job: dict, models: str | None = None) -> pd.DataFrame:
     return df
 
 
-def run(jobs: list[dict], out_dir: Path, max_weight: float, models: str | None = None) -> int:
+def run(jobs: list[dict], out_dir: Path, max_weight: float, models: str | None = None,
+        hourly_cap: float = 4000, pause: float = 2.0) -> int:
+    window = WeightWindow(hourly_cap)
     spent, done = 0.0, 0
     for job in jobs:
         n_days = (job["end"] - job["start"]).days + 1
@@ -150,6 +179,7 @@ def run(jobs: list[dict], out_dir: Path, max_weight: float, models: str | None =
         if spent + weight > max_weight:
             log.info("weight budget reached (%.0f of %.0f); stopping", spent, max_weight)
             break
+        window.wait_for(weight)
         try:
             df = fetch_job(job, models)
         except RateLimited as exc:
@@ -158,10 +188,12 @@ def run(jobs: list[dict], out_dir: Path, max_weight: float, models: str | None =
         path = job_path(out_dir, job["year"], job["cell"])
         path.parent.mkdir(parents=True, exist_ok=True)
         df.to_parquet(path, index=False)
+        window.record(weight)
         spent += weight
         done += 1
-        log.info("saved %s (%d/%d jobs, weight used %.0f)", path.name, done, len(jobs), spent)
-        time.sleep(0.5)
+        log.info("saved %s/%s (%d/%d jobs, weight used %.0f)", path.parent.name, path.name,
+                 done, len(jobs), spent)
+        time.sleep(pause)
     log.info("finished %d jobs this run; %d remain. Re-run the same command to continue.",
              done, len(jobs) - done)
     return done
@@ -177,6 +209,10 @@ def main() -> None:
     parser.add_argument("--end-year", type=int, default=date.today().year)
     parser.add_argument("--max-weight", type=float, default=8000,
                         help="stop after this much estimated API weight (free tier: 10,000/day)")
+    parser.add_argument("--hourly-cap", type=float, default=4000,
+                        help="max estimated weight per rolling hour (free tier: 5,000/hour)")
+    parser.add_argument("--pause", type=float, default=2.0,
+                        help="seconds between requests (free tier: 600 weight/minute)")
     parser.add_argument("--models", default=None, help="optional Open-Meteo 'models' value")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -195,7 +231,7 @@ def main() -> None:
         log.info("turtle observations by year:\n%s", by_year.to_string())
     if args.dry_run:
         return
-    run(jobs, args.out, args.max_weight, args.models)
+    run(jobs, args.out, args.max_weight, args.models, args.hourly_cap, args.pause)
 
 
 if __name__ == "__main__":
